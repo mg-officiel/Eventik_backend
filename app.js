@@ -11,6 +11,8 @@ import { ticketsRoutes } from "./routes/tickets.routes.js";
 import { participantsRoutes } from "./routes/participants.routes.js";
 import { dashboardRoutes } from "./routes/dashboard.routes.js";
 import { promotionsRoutes } from "./routes/promotions.routes.js";
+import { notificationsRoutes } from "./routes/notifications.routes.js";
+import { walletRoutes } from "./routes/wallet.routes.js";
 
 export function createApp() {
   const app = express();
@@ -29,7 +31,11 @@ export function createApp() {
   app.use(compression());
   app.use(express.json({ limit: "1mb" }));
 
-  const limiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 100 });
+  const limiter = rateLimit({ 
+    windowMs: 15 * 60 * 1000, 
+    max: 1000, 
+    message: "Trop de requêtes, veuillez réessayer plus tard." 
+  });
   app.use(limiter);
 
   // Servir les fichiers statiques AVANT les routes et la gestion d'erreur
@@ -42,6 +48,8 @@ export function createApp() {
   app.use("/api/participants", participantsRoutes);
   app.use("/api/dashboard", dashboardRoutes);
   app.use("/api/promotions", promotionsRoutes);
+  app.use("/api/notifications", notificationsRoutes);
+  app.use("/api/wallet", walletRoutes);
 
   app.use((req, res) => res.status(404).json({ message: "Route introuvable" }));
   return app;

@@ -22,7 +22,7 @@ router.post("/evenements/:eventId/types-billet", auth, createTicketType);
 router.put("/types-billet/:id", auth, updateTicketType);
 router.delete("/types-billet/:id", auth, deleteTicketType);
 
-router.post("/purchase", auth, purchaseTicket);
-router.get("/mine", auth, getMyTickets);
+router.post("/tickets/purchase", auth, purchaseTicket);
+router.get("/tickets/mine", auth, getMyTickets);
 
 export { router as ticketsRoutes };

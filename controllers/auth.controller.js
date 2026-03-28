@@ -7,11 +7,13 @@ import { env } from "../config/env.js";
 import { genererTokenVerification, hashSha256 } from "../utils/token.js";
 import { genererSignatureUnique } from "../utils/signature.js";
 import { envoyerMailVerification } from "../services/mail.service.js";
+import { envoyerSMSVerification } from "../services/sms.service.js";
 import { journaliserOperation } from "../services/audit.service.js";
 
 const registerSchema = z.object({
   full_name: z.string().min(2),
   email: z.string().email(),
+  phone_number: z.string().min(8),
   password: z.string().min(6),
   role: z.enum(["ORGANISATEUR", "PARTICIPANT", "AGENT"]).default("PARTICIPANT")
 });
@@ -35,10 +37,10 @@ export async function register(req, res) {
       return res.status(400).json({ errors: parsed.error.flatten() });
     }
 
-    const { full_name, email, password, role } = parsed.data;
+    const { full_name, email, phone_number, password, role } = parsed.data;
 
-    const [exU] = await db.query("SELECT identifiant FROM utilisateurs WHERE adresse_email=:email", { email });
-    if (exU.length) return res.status(409).json({ message: "Email déjà utilisé." });
+    const [exU] = await db.query("SELECT identifiant FROM utilisateurs WHERE adresse_email=:email OR numero_telephone=:phone", { email, phone: phone_number });
+    if (exU.length) return res.status(409).json({ message: "Email ou numéro de téléphone déjà utilisé." });
 
     // On supprime les anciennes préinscriptions pour cet email pour éviter les doublons de codes
     await db.query("DELETE FROM preinscriptions WHERE adresse_email=:email", { email });
@@ -53,17 +55,24 @@ export async function register(req, res) {
 
     await db.query(
       `INSERT INTO preinscriptions 
-       (nom_complet, adresse_email, mot_de_passe_chiffre, role, jeton_validation_hash, expire_le)
-       VALUES (:nom, :email, :pwd, :role, :hash, :exp)`,
-      { nom: full_name, email, pwd: passwordHash, role, hash, exp: expireLe }
+       (nom_complet, adresse_email, numero_telephone, mot_de_passe_chiffre, role, jeton_validation_hash, expire_le)
+       VALUES (:nom, :email, :phone, :pwd, :role, :hash, :exp)`,
+      { nom: full_name, email, phone: phone_number, pwd: passwordHash, role, hash, exp: expireLe }
     );
 
-    // Envoi du code par mail (on passe le code dans le paramètre lien pour compatibilité ou on adapte le service mail)
-    // Idéalement, modifier le service mail pour accepter un template "code"
+    // Envoi du code par mail
     const message = `Votre code de validation EVENTIK est : ${code}`;
     await envoyerMailVerification({ to: email, lien: message, code: code });
+    
+    // On envoie aussi par SMS si configuré (optionnel au register, mais l'utilisateur le demande)
+    // Nous le mettons en try/catch pour ne pas bloquer l'inscription si Twilio échoue
+    try {
+      await envoyerSMSVerification(phone_number, code);
+    } catch (e) {
+      console.warn("SMS initial non envoyé:", e.message);
+    }
 
-    res.status(201).json({ message: "Code de validation envoyé par email.", email });
+    res.status(201).json({ message: "Code de validation envoyé.", email, phone_number });
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "Erreur serveur." });
@@ -90,9 +99,9 @@ export async function verifyCode(req, res) {
     // Validation réussie : Création de l'utilisateur
     const tempSigPart1 = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString();
     const [ins] = await db.query(
-      `INSERT INTO utilisateurs (nom_complet, adresse_email, mot_de_passe_chiffre, role, email_verifie_le, signature_unique)
-       VALUES (:nom, :email, :pwd, :role, NOW(), :sig)`,
-      { nom: p.nom_complet, email: p.adresse_email, pwd: p.mot_de_passe_chiffre, role: p.role, sig: "temp_" + tempSigPart1 }
+      `INSERT INTO utilisateurs (nom_complet, adresse_email, numero_telephone, mot_de_passe_chiffre, role, email_verifie_le, signature_unique)
+       VALUES (:nom, :email, :phone, :pwd, :role, NOW(), :sig)`,
+      { nom: p.nom_complet, email: p.adresse_email, phone: p.numero_telephone, pwd: p.mot_de_passe_chiffre, role: p.role, sig: "temp_" + tempSigPart1 }
     );
 
     const userId = ins.insertId;
@@ -185,12 +194,22 @@ export async function getMe(req, res) {
   try {
     const userId = req.user.id;
     const [[user]] = await db.query(
-      "SELECT identifiant, nom_complet, adresse_email, role, signature_unique, photo_profil FROM utilisateurs WHERE identifiant = :id",
+      "SELECT identifiant, nom_complet, adresse_email, role, signature_unique, photo_profil, solde_portefeuille, credit_portefeuille FROM utilisateurs WHERE identifiant = :id",
       { id: userId }
     );
 
     if (!user) {
       return res.status(404).json({ message: "Utilisateur non trouvé." });
+    }
+
+    // Récupérer le nombre de billets si c'est un participant
+    let ticketsCount = 0;
+    if (user.role === 'PARTICIPANT') {
+        const [[countRes]] = await db.query(
+            "SELECT COUNT(identifiant) as total FROM billets WHERE participant_id = :id AND statut != 'Annulé'",
+            { id: userId }
+        );
+        ticketsCount = countRes.total || 0;
     }
 
     res.json({
@@ -200,6 +219,9 @@ export async function getMe(req, res) {
       role: user.role,
       signature: user.signature_unique,
       photo: user.photo_profil,
+      solde_portefeuille: user.solde_portefeuille,
+      credit_portefeuille: user.credit_portefeuille,
+      ticketsCount: Number(ticketsCount),
     });
   } catch (error) {
     console.error("Erreur getMe:", error);
@@ -224,5 +246,49 @@ export async function updateAvatar(req, res) {
   } catch (error) {
     console.error("Erreur updateAvatar:", error);
     res.status(500).json({ message: "Erreur lors de la mise à jour de la photo." });
+  }
+}
+
+export async function resendSMS(req, res) {
+  try {
+    const { email } = req.body;
+    if (!email) return res.status(400).json({ message: "Email requis." });
+
+    const [[p]] = await db.query("SELECT * FROM preinscriptions WHERE adresse_email = :email", { email });
+    if (!p) return res.status(404).json({ message: "Inscription non trouvée." });
+
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const hash = hashSha256(code);
+    
+    await db.query("UPDATE preinscriptions SET jeton_validation_hash = :hash WHERE identifiant = :id", { hash, id: p.identifiant });
+
+    await envoyerSMSVerification(p.numero_telephone, code);
+    res.json({ message: "Code renvoyé par SMS." });
+  } catch (error) {
+    console.error("Erreur resendSMS:", error);
+    res.status(500).json({ message: "Erreur lors de l'envoi du SMS." });
+  }
+}
+
+export async function resendEmail(req, res) {
+  try {
+    const { email } = req.body;
+    if (!email) return res.status(400).json({ message: "Email requis." });
+
+    const [[p]] = await db.query("SELECT * FROM preinscriptions WHERE adresse_email = :email", { email });
+    if (!p) return res.status(404).json({ message: "Inscription non trouvée." });
+
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const hash = hashSha256(code);
+    
+    await db.query("UPDATE preinscriptions SET jeton_validation_hash = :hash WHERE identifiant = :id", { hash, id: p.identifiant });
+
+    const message = `Votre nouveau code de validation EVENTIK est : ${code}`;
+    await envoyerMailVerification({ to: email, lien: message, code: code });
+
+    res.json({ message: "Code renvoyé par Email." });
+  } catch (error) {
+    console.error("Erreur resendEmail:", error);
+    res.status(500).json({ message: "Erreur lors de l'envoi de l'email." });
   }
 }

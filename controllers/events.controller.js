@@ -6,20 +6,24 @@ export async function getAllEvents(req, res) {
   try {
     const [events] = await db.query(
       `SELECT 
-        identifiant AS id, 
-        titre, 
-        date_heure_debut AS date_debut, 
-        date_heure_fin AS date_fin, 
-        ville, 
-        lieu, 
-        couverture AS photo, 
-        statut, 
+        e.identifiant AS id, 
+        e.titre, 
+        e.date_heure_debut AS date_debut, 
+        e.date_heure_fin AS date_fin, 
+        e.ville, 
+        e.lieu, 
+        e.couverture AS photo, 
+        e.statut, 
         'QR' AS mode_acces, 
-        identifiant_url AS code_unique, 
-        date_modification AS updated_at 
-       FROM evenements 
-       WHERE statut != 'Annulé'
-       ORDER BY date_heure_debut ASC`
+        e.identifiant_url AS code_unique, 
+        e.date_modification AS updated_at,
+        COALESCE(
+          (SELECT prix FROM types_billet WHERE evenement_id = e.identifiant AND (nom LIKE '%Standard%' OR nom LIKE '%NORMAL%') LIMIT 1),
+          (SELECT MIN(prix) FROM types_billet WHERE evenement_id = e.identifiant)
+        ) AS prix_min
+       FROM evenements e
+       WHERE e.statut != 'Annulé'
+       ORDER BY e.date_heure_debut ASC`
     );
 
     // Add minimal structured stats to prevent crashes
@@ -91,13 +95,21 @@ export async function getMyEvents(req, res) {
 
 export async function getEventById(req, res) {
   try {
-    const [rows] = await db.query("SELECT *, couverture AS photo FROM evenements WHERE identifiant = :id AND identifiant_organisateur = :uid", {
-      id: req.params.id,
-      uid: req.user.id
-    });
+    const userId = req.user ? req.user.id : null;
+    const [rows] = await db.query(
+      `SELECT e.*, e.couverture AS photo,
+        COALESCE(
+          (SELECT prix FROM types_billet WHERE evenement_id = :id AND (nom LIKE '%Standard%' OR nom LIKE '%NORMAL%') LIMIT 1),
+          (SELECT MIN(prix) FROM types_billet WHERE evenement_id = :id)
+        ) AS prix_min,
+        (SELECT identifiant FROM billets WHERE evenement_id = :id AND participant_id = :userId AND statut != 'Annulé' LIMIT 1) AS user_ticket_id
+       FROM evenements e WHERE e.identifiant = :id`, 
+      { id: req.params.id, userId }
+    );
     if (!rows.length) return res.status(404).json({ message: "Événement introuvable." });
     res.json(rows[0]);
   } catch (error) {
+    console.error("Erreur getEventById:", error);
     res.status(500).json({ message: "Erreur serveur." });
   }
 }
@@ -185,6 +197,32 @@ export async function createEvent(req, res) {
         unique: entree_unique !== undefined ? entree_unique : 1 
       }
     );
+
+    // Après l'insertion réussie, envoyer l'email de confirmation à l'organisateur
+    const [[user]] = await db.query("SELECT adresse_email FROM utilisateurs WHERE identifiant = ?", [req.user.id]);
+    
+    // Créer la notification système
+    await db.query(
+      `INSERT INTO notifications (utilisateur_id, titre, message, type)
+       VALUES (:uid, :titre, :message, 'SUCCES')`,
+      {
+        uid: req.user.id,
+        titre: "Événement créé ! 🚀",
+        message: `Votre événement "${titre}" est maintenant en ligne.`
+      }
+    ).catch(err => console.error("Erreur création notification évènement:", err));
+
+    if (user && user.adresse_email) {
+      import("../services/mail.service.js").then(m => {
+        m.envoyerMailCreationEvenement({
+          to: user.adresse_email,
+          eventTitle: titre,
+          startDate: date_heure_debut,
+          city: ville || "Non spécifié",
+          idUrl: slug
+        });
+      }).catch(err => console.error("Erreur envoi mail création évènement:", err));
+    }
 
     res.status(201).json({ 
       message: "Événement créé avec succès.", 

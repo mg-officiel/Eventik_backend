@@ -4,7 +4,7 @@ import { envoyerMailStaff } from "../services/mail.service.js";
 
 export async function updateTickets(req, res) {
   try {
-    const { eventId } = req.params;
+    const { id: eventId } = req.params;
     const { tickets } = req.body; // Array of { nom, prix, quantite }
 
     if (!Array.isArray(tickets)) {
@@ -17,12 +17,12 @@ export async function updateTickets(req, res) {
       await connection.query("START TRANSACTION");
 
       // 1. Delete existing tickets for this event
-      await connection.query("DELETE FROM types_billet WHERE identifiant_evenement = :id", { id: eventId });
+      await connection.query("DELETE FROM types_billet WHERE evenement_id = :id", { id: eventId });
 
       // 2. Insert new tickets
       for (const t of tickets) {
         await connection.query(
-          "INSERT INTO types_billet (identifiant_evenement, nom, prix, quantite) VALUES (:id, :nom, :prix, :qte)",
+          "INSERT INTO types_billet (evenement_id, nom, prix, quantite) VALUES (:id, :nom, :prix, :qte)",
           { id: eventId, nom: t.nom, prix: parseFloat(t.prix), qte: parseInt(t.quantite) }
         );
       }

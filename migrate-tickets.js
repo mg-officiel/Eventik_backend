@@ -5,7 +5,7 @@ async function run() {
         await db.query(`
       CREATE TABLE IF NOT EXISTS types_billet (
         identifiant INT AUTO_INCREMENT PRIMARY KEY,
-        identifiant_evenement INT NOT NULL,
+        evenement_id INT NOT NULL,
         nom VARCHAR(100) NOT NULL,
         prix DECIMAL(10, 2) NOT NULL DEFAULT 0.00,
         quantite INT NOT NULL DEFAULT 0,
